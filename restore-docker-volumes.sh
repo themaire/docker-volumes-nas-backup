@@ -20,8 +20,9 @@
 #                        conteneurs concernés sont arrêtés pendant la restauration.
 #
 # Options :
-#   --list              Liste les sauvegardes disponibles sur le NAS et quitte.
-#   --timestamp TS      Sauvegarde à restaurer (par défaut : la plus récente).
+#   --list              Liste les sauvegardes du NAS, avec leur sélection, et quitte.
+#   --timestamp TS      Sauvegarde à restaurer (par défaut : la plus récente complète
+#                       qui couvre la demande : ALL, ou une sauvegarde du/des conteneur(s)).
 #   --volume nom[,...]  Restaure ces volumes Docker par leur nom directement. Utile si
 #                        le conteneur d'origine n'existe plus. Combinable avec --path.
 #   --path chemin[,...] Restaure ces dossiers d'application (chemins hôte absolus sous
@@ -83,8 +84,9 @@ Arguments :
                        conteneurs concernés sont arrêtés pendant la restauration.
 
 Options :
-  --list              Liste les sauvegardes disponibles sur le NAS et quitte.
-  --timestamp TS      Sauvegarde à restaurer (par défaut : la plus récente).
+  --list              Liste les sauvegardes du NAS, avec leur sélection, et quitte.
+  --timestamp TS      Sauvegarde à restaurer (par défaut : la plus récente complète
+                      qui couvre la demande : ALL, ou une sauvegarde du/des conteneur(s)).
   --volume nom[,...]  Restaure ces volumes Docker par leur nom directement. Utile si
                        le conteneur d'origine n'existe plus. Combinable avec --path.
   --path chemin[,...] Restaure ces dossiers d'application (chemins hôte absolus sous
@@ -231,9 +233,17 @@ trap cleanup EXIT INT TERM
 # --------------------------------------------------------------------------
 # Liste des sauvegardes disponibles sur le NAS
 # --------------------------------------------------------------------------
+# Lignes "dossier<TAB>sélection", dans l'ordre chronologique. La sélection vient du
+# fichier .selection écrit par la sauvegarde ("ALL" ou les conteneurs sauvegardés seuls) ;
+# un dossier sans ce fichier (sauvegarde antérieure) compte comme ALL. Script POSIX (sh du
+# NAS).
 list_remote_backups() {
-    ssh "${SSH_OPTS[@]}" "${NAS_USER}@${NAS_HOST}" \
-        "find '${NAS_BACKUP_PATH}' -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort"
+    ssh "${SSH_OPTS[@]}" "${NAS_USER}@${NAS_HOST}" "sh -s -- '${NAS_BACKUP_PATH}'" <<'EOF'
+cd "$1" || exit 1
+find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | while read -r d; do
+    printf '%s\t%s\n' "${d}" "$(cat "${d}/.selection" 2>/dev/null || echo ALL)"
+done
+EOF
 }
 
 # Clé SSH dédiée absente : sur un terminal interactif, proposer de la générer plutôt que
@@ -257,7 +267,7 @@ fi
 
 if [[ "${ACTION}" == "list" ]]; then
     echo "Sauvegardes disponibles sur ${NAS_USER}@${NAS_HOST}:${NAS_BACKUP_PATH} :"
-    list_remote_backups
+    list_remote_backups | awk -F '\t' '{ printf "%s  [%s]\n", $1, $2 }'
     exit 0
 fi
 
@@ -343,14 +353,29 @@ fi
 # Détermination du timestamp à restaurer
 # --------------------------------------------------------------------------
 if [[ -z "${TARGET_TIMESTAMP}" ]]; then
-    # Les sauvegardes partielles ("_incomplet") ne sont jamais choisies par défaut : il
-    # faut les demander explicitement avec --timestamp.
-    TARGET_TIMESTAMP="$(list_remote_backups | grep -v '_incomplet$' | tail -n 1 || true)"
+    # La plus récente sauvegarde complète qui couvre la demande : une sauvegarde ALL, ou,
+    # pour une liste de conteneurs, une sauvegarde ponctuelle qui les contient tous. Les
+    # sauvegardes partielles ("_incomplet") ne sont jamais choisies par défaut : il faut
+    # les demander explicitement avec --timestamp.
+    TARGET_SELECTION=""
+    while IFS=$'\t' read -r dir sel; do
+        [[ "${dir}" == *_incomplet ]] && continue
+        if [[ "${sel}" != "ALL" ]]; then
+            [[ "${#CONTAINERS[@]}" -gt 0 ]] || continue
+            covers=1
+            for c in "${CONTAINERS[@]}"; do
+                [[ " ${sel} " == *" ${c} "* ]] || { covers=0; break; }
+            done
+            [[ "${covers}" -eq 1 ]] || continue
+        fi
+        TARGET_TIMESTAMP="${dir}"
+        TARGET_SELECTION="${sel}"
+    done < <(list_remote_backups || true)
     if [[ -z "${TARGET_TIMESTAMP}" ]]; then
-        log "ERROR" "Aucune sauvegarde complète trouvée sur le NAS (voir --list, puis --timestamp)."
+        log "ERROR" "Aucune sauvegarde complète trouvée sur le NAS pour cette demande (voir --list, puis --timestamp)."
         exit 1
     fi
-    log "INFO" "Aucun --timestamp fourni, utilisation de la plus récente complète : ${TARGET_TIMESTAMP}"
+    log "INFO" "Aucun --timestamp fourni, utilisation de la plus récente complète : ${TARGET_TIMESTAMP} (sélection : ${TARGET_SELECTION})"
 fi
 
 REMOTE_DIR="${NAS_BACKUP_PATH}/${TARGET_TIMESTAMP}"

@@ -68,7 +68,7 @@ cp docker-backup.conf.example docker-backup.conf
 | `NAS_SSH_KEY`     | Chemin vers la clé privée SSH                                             |
 | `NAS_BACKUP_PATH` | Dossier distant où stocker les sauvegardes                                |
 | `LOCAL_TMP_DIR`   | Dossier local temporaire (avant transfert vers le NAS)                    |
-| `RETENTION_COUNT` | Nombre de sauvegardes à conserver, les plus récentes (local + NAS)        |
+| `RETENTION_COUNT` | Nombre de sauvegardes à conserver, les plus récentes, **par sélection** : autant de `ALL`, et autant pour chaque conteneur sauvegardé seul (local + NAS) |
 | `LOG_FILE`        | Fichier de log                                                            |
 | `EXCLUDE_VOLUMES` | Volumes à exclure en mode `ALL` (séparés par des espaces)                 |
 | `APPDATA_PATH_PREFIX` | Préfixe hôte des données d'application à sauvegarder en plus des volumes Docker (ex : `/DATA/AppData`). Vide = désactivé. |
@@ -114,11 +114,18 @@ Exemple de config :
   sauvegardes les plus récentes sont ensuite conservées (locales et distantes, triées
   par nom de dossier — pas par âge en jours, pour un nombre fixe même avec des runs
   espacés ou manuels).
+- **Rétention par sélection** : chaque dossier de sauvegarde contient un fichier
+  `.selection` (`ALL`, ou les conteneurs demandés, triés et séparés par un espace). Sur
+  le NAS, la rétention garde `RETENTION_COUNT` sauvegardes `ALL`, et autant pour chaque
+  sélection ponctuelle (`./backup-docker-volumes.sh homeassistant` en garde 5 de
+  `homeassistant`). Une sauvegarde ponctuelle n'évince donc jamais une sauvegarde `ALL`,
+  et inversement. Un dossier sans `.selection` (antérieur à ce fichier) compte comme
+  `ALL`.
 - **Sauvegarde partielle** : si un volume/dossier échoue, le reste est quand même envoyé,
   mais dans `NAS_BACKUP_PATH/<horodatage>_incomplet/` (et une notification est envoyée).
   Ces dossiers ne comptent pas dans la rétention, pour qu'une série de nuits ratées ne
   fasse pas disparaître les dernières sauvegardes complètes ; chacun est supprimé dès
-  qu'une sauvegarde complète plus récente existe.
+  qu'une sauvegarde complète plus récente de la même sélection existe.
 
 ## Planification (cron)
 
@@ -147,9 +154,9 @@ Reprendre le port, la clé et `utilisateur@nas` de `docker-backup.conf`.
   environnement minimaux.
 - **Journaux** : le détail de chaque run est dans `LOG_FILE` ; `cron.log` ne sert qu'à
   comprendre un script qui n'aurait même pas démarré.
-- **Rétention** : les sauvegardes manuelles d'un seul conteneur comptent dans les
-  `RETENTION_COUNT` conservées. Des sauvegardes ponctuelles fréquentes peuvent donc
-  évincer des sauvegardes complètes `ALL`.
+- **Rétention** : chaque sélection ponctuelle différente garde ses propres
+  `RETENTION_COUNT` sauvegardes. Des sauvegardes manuelles de nombreux conteneurs
+  différents occupent donc de la place sur le NAS jusqu'à leur suppression à la main.
 - **Points de montage requis** (`REQUIRED_MOUNTS`) : avant tout arrêt de conteneur,
   chaque point non monté est monté en démarrant son unité systemd (ex :
   `/mnt/nas/backup` → `mnt-nas-backup.mount`). Le script utilise `sudo -n`, qui échoue
@@ -177,8 +184,13 @@ Reprendre le port, la clé et `utilisateur@nas` de `docker-backup.conf`.
 ```
 
 - Sans argument (et sans `--list`) : affiche l'aide et quitte (code 1).
-- `--timestamp` : choisit une sauvegarde précise (défaut : la plus récente **complète** ;
-  une sauvegarde `_incomplet` doit être demandée explicitement).
+- `--list` affiche la sélection de chaque sauvegarde entre crochets
+  (`2026-12-09_21-44-23  [homeassistant]`).
+- `--timestamp` : choisit une sauvegarde précise. Par défaut, c'est la plus récente
+  **complète** qui couvre la demande : une sauvegarde `ALL`, ou, pour une restauration
+  de conteneurs, une sauvegarde ponctuelle qui les contient tous. Avec `ALL`, `--volume`
+  ou `--path`, seules les sauvegardes `ALL` sont choisies par défaut. Une sauvegarde
+  `_incomplet` doit être demandée explicitement.
 - Toutes les archives à restaurer sont vérifiées (`tar tzf`) **avant** la confirmation :
   si l'une est corrompue, rien n'est arrêté ni modifié.
 - `--volume nom[,nom...]` : restaure directement un/des volume(s) Docker par leur nom.

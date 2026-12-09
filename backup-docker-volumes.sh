@@ -496,6 +496,17 @@ if [[ "${BACKUP_FAILED}" -eq 1 ]]; then
     REMOTE_NAME="${TIMESTAMP}_incomplet"
 fi
 
+# Sélection de la sauvegarde ("ALL", ou les conteneurs demandés triés, séparés par un
+# espace) : la rétention garde RETENTION_COUNT sauvegardes par sélection, pour qu'une
+# sauvegarde ponctuelle d'un conteneur n'évince pas une sauvegarde ALL (et inversement).
+# Un dossier sans ce fichier (sauvegarde antérieure) compte comme ALL.
+if [[ "${ALL_MODE}" -eq 1 ]]; then
+    SELECTION="ALL"
+else
+    SELECTION="$(printf '%s\n' "${CONTAINERS[@]}" | sort -u | paste -sd' ')"
+fi
+printf '%s\n' "${SELECTION}" > "${BACKUP_DIR}/.selection"
+
 # --------------------------------------------------------------------------
 # Transfert vers le NAS via rsync/SSH
 # --------------------------------------------------------------------------
@@ -517,7 +528,7 @@ rm -rf "${BACKUP_DIR}"
 # Pas de "-mtime +N" en jours : avec des runs espacés ou manuels, ça garderait un nombre
 # imprévisible de sauvegardes plutôt qu'un nombre fixe.
 # --------------------------------------------------------------------------
-log "INFO" "Nettoyage : conservation des ${RETENTION_COUNT} sauvegarde(s) la/les plus récente(s)..."
+log "INFO" "Nettoyage : conservation des ${RETENTION_COUNT} sauvegarde(s) la/les plus récente(s) par sélection (ALL, ou chaque conteneur sauvegardé seul)..."
 
 local_total="$(find "${LOCAL_TMP_DIR}" -mindepth 1 -maxdepth 1 -type d -printf '.\n' 2>/dev/null | wc -l)"
 if [[ "${local_total}" -gt "${RETENTION_COUNT}" ]]; then
@@ -526,25 +537,35 @@ if [[ "${local_total}" -gt "${RETENTION_COUNT}" ]]; then
         | while read -r d; do rm -rf -- "${LOCAL_TMP_DIR:?}/${d}"; done
 fi
 
-# Sur le NAS, seules les sauvegardes complètes (nom = horodatage exact) comptent dans la
-# rétention. Une sauvegarde "_incomplet" est supprimée dès qu'une sauvegarde complète
-# plus récente existe ; tant que ce n'est pas le cas, elle est gardée (c'est alors ce
-# qu'il y a de plus récent pour les éléments qui ont réussi). Script POSIX (sh du NAS).
+# Sur le NAS, la rétention se fait par sélection (fichier .selection, ALL par défaut) :
+# RETENTION_COUNT sauvegardes ALL, et autant pour chaque sauvegarde ponctuelle d'un
+# conteneur (ou d'une même liste de conteneurs). Seules les sauvegardes complètes (nom =
+# horodatage exact) comptent. Une sauvegarde "_incomplet" est supprimée dès qu'une
+# sauvegarde complète plus récente de la même sélection existe ; tant que ce n'est pas
+# le cas, elle est gardée (c'est alors ce qu'il y a de plus récent pour les éléments qui
+# ont réussi). Script POSIX (sh du NAS).
 ssh "${SSH_OPTS[@]}" "${NAS_USER}@${NAS_HOST}" \
     "sh -s -- '${NAS_BACKUP_PATH}' '${RETENTION_COUNT}'" <<'EOF' || log "WARN" "Échec du nettoyage des anciennes sauvegardes sur le NAS."
 cd "$1" || exit 1
 keep="$2"
-complets=$(find . -mindepth 1 -maxdepth 1 -type d -name '????-??-??_??-??-??' -printf '%f\n' | sort)
-total=$(printf '%s\n' "${complets}" | grep -c .)
-if [ "${total}" -gt "${keep}" ]; then
-    printf '%s\n' "${complets}" | head -n $((total - keep)) \
-        | while read -r d; do rm -rf -- "${d}"; done
-fi
-dernier=$(printf '%s\n' "${complets}" | tail -n 1)
-[ -n "${dernier}" ] || exit 0
+selection() { cat "$1/.selection" 2>/dev/null || echo ALL; }
+# Lignes "sélection<TAB>dossier", dans l'ordre chronologique.
+complets=$(find . -mindepth 1 -maxdepth 1 -type d -name '????-??-??_??-??-??' -printf '%f\n' | sort \
+    | while read -r d; do printf '%s\t%s\n' "$(selection "${d}")" "${d}"; done)
+[ -n "${complets}" ] || exit 0
+dossiers_de() { printf '%s\n' "${complets}" | awk -F '\t' -v s="$1" '$1 == s { print $2 }'; }
+printf '%s\n' "${complets}" | cut -f 1 | sort -u | while IFS= read -r sel; do
+    total=$(dossiers_de "${sel}" | grep -c .)
+    if [ "${total}" -gt "${keep}" ]; then
+        dossiers_de "${sel}" | head -n $((total - keep)) \
+            | while read -r d; do rm -rf -- "${d}"; done
+    fi
+done
 find . -mindepth 1 -maxdepth 1 -type d -name '*_incomplet' -printf '%f\n' \
     | while read -r d; do
         ts="${d%_incomplet}"
+        dernier=$(dossiers_de "$(selection "${d}")" | tail -n 1)
+        [ -n "${dernier}" ] || continue
         plus_ancien=$(printf '%s\n%s\n' "${ts}" "${dernier}" | sort | head -n 1)
         if [ "${plus_ancien}" = "${ts}" ] && [ "${ts}" != "${dernier}" ]; then
             rm -rf -- "${d}"

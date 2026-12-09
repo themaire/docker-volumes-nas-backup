@@ -34,9 +34,9 @@ Running either script for real stops and restarts live containers, and a restore
   - A `trap cleanup EXIT INT TERM` restarts every container in `STOPPED_CONTAINERS` and calls `NOTIFY_CMD` on failure.
   - A `flock` on `/tmp/docker-volume-backup.lock` (or `-restore.lock`) prevents concurrent runs.
   - `set -euo pipefail` is on, so use the `"${arr[@]-}"` idiom for arrays that may be empty.
-- **Retention** keeps the `RETENTION_COUNT` newest timestamp-named directories, both locally and on the NAS (sorted by name, not by `-mtime`). When any item fails, the backup is still uploaded, but as `<timestamp>_incomplet/`:
+- **Retention** keeps the `RETENTION_COUNT` newest timestamp-named directories, both locally and on the NAS (sorted by name, not by `-mtime`). On the NAS it is counted **per selection**: each backup directory holds a `.selection` file (`ALL`, or the requested containers sorted and space-separated; a directory without it counts as `ALL`), so a one-off backup of a container never evicts an `ALL` backup. Restore without `--timestamp` picks the newest complete backup that covers the request (`ALL`, or a one-off selection containing every requested container). When any item fails, the backup is still uploaded, but as `<timestamp>_incomplet/`:
   - `_incomplet` directories do not count toward retention.
-  - Each one is deleted as soon as a newer complete backup exists.
+  - Each one is deleted as soon as a newer complete backup of the same selection exists.
   - Restore never picks one by default.
   - NAS-side pruning is a POSIX `sh -s` heredoc, because the NAS shell is not bash.
 - **Restore checks every selected archive with `tar tzf` before the confirmation prompt,** so a corrupt archive aborts the restore before any container is stopped or any data is wiped.
